@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>逐页 · PDF 课件讲解</title>
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/theme.css">
+  <script defer src="/vendor/katex/katex.min.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">逐</span>
+      <div class="brand-text"><h1>逐页</h1><span>PDF 课件精读与 AI 讲解</span></div>
+      <span id="progress-pill" class="progress-pill" hidden></span>
+    </div>
+    <div class="mast-actions">
+      <div id="theme-switcher" class="segmented" role="group" aria-label="阅读主题">
+        <button type="button" data-theme-choice="paper" aria-pressed="true">暖纸</button>
+        <button type="button" data-theme-choice="light" aria-pressed="false">亮白</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">深色</button>
+      </div>
+      <button id="export-open" type="button" hidden title="导出复习讲义 (.md)">导出讲义</button>
+      <button id="ai-config-open" type="button" class="ai-config-btn" title="配置 AI 接口、API Key 与模型"><span class="ai-dot" aria-hidden="true"></span><span id="ai-config-label">API 配置</span></button>
+      <button id="help-open" type="button" aria-label="快捷键说明" title="快捷键说明 (?)">?</button>
+      <button id="open" type="button" class="primary-outline">导入 PDF</button>
+      <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+    </div>
+  </header>
+
+  <main>
+    <section class="empty" id="empty" aria-labelledby="empty-title">
+      <div class="empty-card">
+        <div class="sheet-icon" aria-hidden="true">PDF</div>
+        <h2 id="empty-title">从一份课件开始精读</h2>
+        <p class="empty-lead">拖入 PDF，或从电脑选择文件。支持原位双语对照、数学公式排版、局部框选追问与离线笔记留存。</p>
+        <div class="empty-cta"><button class="primary" id="open-empty" type="button">选择 PDF 文件</button><small>最多 60 MB · 支持 PPT 导出的 PDF · 纯本机读取</small></div>
+        <div class="empty-capabilities" aria-label="核心能力">
+          <div><strong>原位对照翻译</strong><span>保留图表版式，支持底衬与原文透视</span></div>
+          <div><strong>流式讲解与公式</strong><span>KaTeX 数学排版，自测题点击看答案</span></div>
+          <div><strong>随堂笔记与复盘</strong><span>自动缓存进度，一键导出 Markdown 讲义</span></div>
+        </div>
+      </div>
+      <section id="recent-wrap" class="recent-wrap" hidden aria-labelledby="recent-title"><div class="recent-head"><h3 id="recent-title">最近学习的课件</h3><small>重新导入同名同内容 PDF 即可恢复讲解、笔记与学习进度</small></div><ul id="recent-list" class="recent-list"></ul></section>
+    </section>
+
+    <section id="work" hidden aria-label="PDF 阅读工作台">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <button id="drawer-toggle" type="button" aria-expanded="false" aria-controls="drawer" title="目录、缩略图与全文搜索 ([)">目录与页面</button>
+          <div class="document"><span class="eyebrow">当前课件</span><strong id="filename"></strong></div>
+        </div>
+        <div class="view-tools">
+          <nav aria-label="翻页"><button id="prev" type="button" aria-label="上一页" title="上一页 (←)">‹</button><label class="pager"><input id="page" type="number" min="1" value="1" aria-label="页码"><span>/</span><span id="total"></span></label><button id="next" type="button" aria-label="下一页" title="下一页 (→)">›</button></nav>
+          <div class="zoom-tools" role="group" aria-label="阅读缩放"><button id="zoom-out" type="button" aria-label="缩小" title="缩小 (-)">−</button><button id="zoom-value" type="button" title="适合宽度 (0)" aria-label="恢复适合宽度">100%</button><button id="zoom-in" type="button" aria-label="放大" title="放大 (+)">+</button></div>
+          <div class="view-switch segmented" role="group" aria-label="布局模式"><button id="mode-compare" type="button" aria-pressed="true">三栏</button><button id="mode-focus" type="button" aria-pressed="false">双栏</button><button id="focus-reader" type="button" aria-pressed="false">全屏画布</button></div>
+        </div>
+        <div class="actions"><button id="star-page" type="button" aria-pressed="false" title="标记重点页 (S)">☆ 重点</button><label class="sr" for="lang">译文语言</label><select id="lang"><option>简体中文</option><option>繁體中文</option><option>English</option><option>日本語</option><option>한국어</option><option>Español</option><option>Français</option><option>Deutsch</option></select><button id="translate" type="button">翻译本页</button></div>
+      </div>
+      <div class="workspace">
+        <aside id="drawer" class="drawer" hidden aria-label="课件导航与搜索">
+          <div class="drawer-tabs" role="tablist"><button type="button" role="tab" data-drawer-tab="pages" aria-selected="true">页面</button><button type="button" role="tab" data-drawer-tab="toc" aria-selected="false">目录</button><button type="button" role="tab" data-drawer-tab="search" aria-selected="false">搜索</button></div>
+          <div id="drawer-panel-pages" class="drawer-panel"><div class="filter-row" role="group" aria-label="筛选页面"><button type="button" data-page-filter="all" aria-pressed="true">全部</button><button type="button" data-page-filter="starred" aria-pressed="false">⭐ 重点</button><button type="button" data-page-filter="explained" aria-pressed="false">已讲解</button><button type="button" data-page-filter="noted" aria-pressed="false">有笔记</button></div><div id="thumbs" class="thumbs"></div><div class="drawer-foot"><button id="clear-doc-data" type="button" class="quiet danger-quiet">清空本课件缓存</button></div></div>
+          <div id="drawer-panel-toc" class="drawer-panel" hidden><div id="toc-list" class="toc-list"></div></div>
+          <div id="drawer-panel-search" class="drawer-panel" hidden><form id="search-form" class="search-form"><input id="search-input" type="search" placeholder="搜索课件文字…" maxlength="200" aria-label="搜索课件文字"><button id="search-btn" type="submit">搜索</button></form><div id="search-results" class="search-results"></div></div>
+        </aside>
+        <div id="grid" class="grid compare">
+          <section id="source-pane" class="pane reader" aria-label="原文"><div class="pane-head"><div class="pane-title"><span class="eyebrow">原文</span><small id="source-status" role="status"></small></div><div class="pane-tools"><button id="crop-toggle" class="quiet" type="button" aria-pressed="false" title="在原文上框选公式或图表局部区域进行追问">框选追问</button><button id="toggle-translation" class="quiet" type="button" aria-controls="translation" aria-expanded="true" hidden>展开译文</button></div></div><div id="source" class="canvas" tabindex="0" role="region" aria-label="原文页面"></div></section>
+          <div id="split-1" class="splitter" role="separator" aria-orientation="vertical" aria-label="调整原文与译文宽度" title="左右拖动调整宽度，双击恢复" tabindex="0"></div>
+          <section id="translation" class="pane reader" aria-label="译文"><div class="pane-head"><div class="pane-title"><span class="eyebrow">译文 <span id="translation-lang" class="pane-detail"></span></span></div><div class="pane-tools"><button id="overlay-backdrop-toggle" class="quiet" type="button" aria-pressed="true" title="为译文文字添加半透明底衬">文字底衬</button><button id="hide-translation" class="quiet" type="button">收起</button></div></div><div id="translated" class="canvas with-backdrop" tabindex="0" role="region" aria-label="译文页面"></div><div id="hover-original" class="hover-original" hidden></div></section>
+          <div id="split-2" class="splitter" role="separator" aria-orientation="vertical" aria-label="调整阅读区与讲解区宽度" title="左右拖动调整宽度，双击恢复" tabindex="0"></div>
+          <aside id="lecture" class="pane lecture" aria-labelledby="lecture-title"><div class="pane-head"><div class="pane-title"><h2 id="lecture-title">AI 讲解</h2><span id="lecture-page" class="tag"></span></div><div class="pane-tools"><button id="note-toggle" class="quiet" type="button" aria-expanded="false" aria-controls="user-note-box">随堂笔记</button></div></div>
+            <div id="user-note-box" class="user-note-box" hidden><div class="user-note-head"><label for="user-note">本页随堂笔记</label><small id="user-note-status">自动保存</small></div><textarea id="user-note" rows="3" maxlength="8000" placeholder="记录本页要点、推导细节或易错点…"></textarea></div>
+            <div class="lecture-actions"><button id="explain" type="button" class="primary">讲解本页</button><button id="stop-explain" type="button" class="stop-btn" hidden>停止生成</button></div>
+            <div id="notes" class="notes" role="log" aria-live="polite" aria-label="本页讲解与追问"></div>
+            <form id="followup" class="followup" hidden><div id="quick-prompts" class="quick-prompts" aria-label="快捷追问"><button type="button" data-quick="请用一个通俗的例子解释本页核心概念。">通俗举例</button><button type="button" data-quick="请一步步拆解本页中的公式推导或图表信息。">拆解公式/图表</button><button type="button" data-quick="围绕本页内容再出一道稍微有挑战性的思考题（先给题，再用参考答案给出解析）。">出题考我</button><button type="button" data-quick="请帮我提炼本页最需要记住的 3 条考试/复习要点。">记忆要点</button></div><div id="crop-preview" class="crop-preview" hidden><img id="crop-thumb" alt="已框选的局部区域"><span>已附带局部框选截图</span><button id="crop-clear" type="button" class="quiet" aria-label="移除框选截图">移除</button></div><label for="question">追问本页 <small class="hint-inline">Enter 发送 · Shift+Enter 换行</small></label><textarea id="question" rows="2" maxlength="4000" placeholder="哪里还不明白？可输入问题，或点击左侧「框选追问」后提问。"></textarea><div class="followup-bottom"><small id="lecture-status" role="status"></small><button id="followup-send" type="submit">发送追问</button></div></form>
+          </aside>
+        </div>
+      </div>
+      <footer>PDF 在本机读取。点击讲解或翻译时，仅将当前页所需的文字或图像发送给 AI 服务；笔记与记录保存在本机浏览器中。</footer>
+    </section>
+  </main>
+
+  <div id="export-modal" class="modal-backdrop" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="export-title"><div class="modal-head"><h2 id="export-title">导出 Markdown 复习讲义</h2><button id="export-close" type="button" class="quiet" aria-label="关闭">×</button></div><p id="export-summary" class="modal-desc"></p><div class="modal-options"><label><input type="radio" name="export-scope" value="learned" checked> 全部已讲解或含笔记的页面</label><label><input type="radio" name="export-scope" value="starred"> 仅⭐重点标记的页面</label></div><div class="modal-actions"><button id="export-cancel" type="button">取消</button><button id="export-download" type="button" class="primary">下载 .md 讲义</button></div></div></div>
+  <div id="ai-config-modal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ai-config-title">
+      <div class="modal-head"><h2 id="ai-config-title">AI 接口与模型配置</h2><button id="ai-config-close" type="button" class="quiet" aria-label="关闭">×</button></div>
+      <p class="modal-desc">填入兼容 OpenAI 格式的 Base URL 与 API Key，点击「连接」读取可用模型后选择一个模型。</p>
+      <form id="ai-config-form" class="ai-form" novalidate>
+        <div class="field">
+          <label for="ai-base-url">Base URL</label>
+          <input id="ai-base-url" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false" required>
+          <small class="field-hint">请填写完整接口前缀，例如 <code>https://api.openai.com/v1</code></small>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="ai-api-key">API Key</label><button id="ai-key-toggle" type="button" class="quiet">显示</button></div>
+          <input id="ai-api-key" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false">
+          <small id="ai-key-hint" class="field-hint"></small>
+        </div>
+        <fieldset class="field-fieldset">
+          <legend>API Key 保存方式</legend>
+          <div class="modal-options compact-options">
+            <label><input type="radio" name="ai-key-mode" value="session"> 每次需要输入（仅本次运行有效，不保存至本地）</label>
+            <label><input type="radio" name="ai-key-mode" value="local" checked> 保存在本地（下次启动直接连接）</label>
+          </div>
+        </fieldset>
+        <div class="connect-row">
+          <button id="ai-connect" type="button">连接并读取模型</button>
+          <span id="ai-connect-status" class="ai-status" role="status"></span>
+        </div>
+        <div class="field">
+          <div class="field-head"><label for="ai-model">选择模型 (Model)</label><input id="ai-model-filter" type="search" class="model-filter" placeholder="筛选模型…" aria-label="筛选模型" hidden></div>
+          <select id="ai-model" disabled><option value="">请先点击「连接并读取模型」</option></select>
+        </div>
+        <div class="modal-actions modal-actions-split">
+          <button id="ai-clear-key" type="button" class="quiet danger-quiet" hidden>清除已保存密钥</button>
+          <div class="modal-actions-right"><button id="ai-config-cancel" type="button">取消</button><button id="ai-config-save" type="submit" class="primary">保存配置</button></div>
+        </div>
+      </form>
+    </div>
+  </div>
+  <div id="help-modal" class="modal-backdrop" hidden><div class="modal" role="dialog" aria-modal="true" aria-labelledby="help-title"><div class="modal-head"><h2 id="help-title">快捷键与操作指南</h2><button id="help-close" type="button" class="quiet" aria-label="关闭">×</button></div><dl class="shortcut-grid"><div><dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>上一页 / 下一页</dd></div><div><dt><kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd></dt><dd>放大 / 缩小 / 恢复适合宽度</dd></div><div><dt><kbd>E</kbd></dt><dd>讲解本页</dd></div><div><dt><kbd>T</kbd></dt><dd>翻译本页</dd></div><div><dt><kbd>C</kbd></dt><dd>展开或收起译文栏</dd></div><div><dt><kbd>S</kbd></dt><dd>切换本页重点星标</dd></div><div><dt><kbd>[</kbd></dt><dd>打开或收起左侧导航抽屉</dd></div><div><dt><kbd>/</kbd></dt><dd>打开全文检索</dd></div><div><dt><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd></dt><dd>追问框发送 / 换行</dd></div><div><dt><kbd>Esc</kbd></dt><dd>关闭弹窗或退出框选模式</dd></div></dl></div></div>
+  <button id="error" type="button" class="error" aria-live="assertive" title="点击关闭" hidden><span id="error-text"></span><span aria-hidden="true">×</span></button>
+</body>
+</html>
