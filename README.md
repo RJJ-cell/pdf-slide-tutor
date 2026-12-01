@@ -14,6 +14,37 @@
 
 ---
 
+## 下载与获取
+
+仓库地址：<https://github.com/RJJ-cell/pdf-slide-tutor>
+
+### 方式一：一键直链下载 ZIP（最简单，无需安装 Git）
+
+- 点击官方直链直接下载最新源码压缩包：[下载 main 分支 ZIP](https://github.com/RJJ-cell/pdf-slide-tutor/archive/refs/heads/main.zip)
+- 或在 GitHub 仓库主页点击右上角绿色 **`<> Code`** → **`Download ZIP`**。
+- 下载后右键解压到任意文件夹即可。
+
+### 方式二：Windows PowerShell 一行命令下载并解压
+
+不想安装 Git 或打开网页时，可直接在目标文件夹打开 PowerShell 粘贴执行：
+
+```powershell
+Invoke-WebRequest https://github.com/RJJ-cell/pdf-slide-tutor/archive/refs/heads/main.zip -OutFile pdf-slide-tutor.zip; Expand-Archive pdf-slide-tutor.zip -DestinationPath . -Force; Remove-Item pdf-slide-tutor.zip
+```
+
+解压后进入 `pdf-slide-tutor-main` 目录，双击 `start.bat` 即可启动。
+
+### 方式三：使用 Git 克隆（推荐，方便后续一键更新）
+
+```bash
+git clone https://github.com/RJJ-cell/pdf-slide-tutor.git
+cd pdf-slide-tutor
+```
+
+后续想要拉取最新版本，在项目目录运行 `git pull` 即可；若已安装 GitHub CLI，也可用 `gh repo clone RJJ-cell/pdf-slide-tutor`。
+
+---
+
 ## 快速开始
 
 ### 方式一：Windows 一键启动（推荐）
