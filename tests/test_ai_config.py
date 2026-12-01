@@ -103,6 +103,33 @@ class AIConfigUnitTests(unittest.TestCase):
         on_disk = json.loads(self.cfg_path.read_text(encoding='utf-8'))
         self.assertNotIn('api_key', on_disk)
 
+    def test_free_google_and_microsoft_translation_and_auto_fallback(self):
+        page = {'regions': [{'id': 0, 'text': 'Learning from data'}, {'id': 1, 'text': 'Test the prediction'}]}
+
+        with patch.object(ai, '_microsoft_translate_text', return_value='从数据中学习\n测试预测') as ms_fn, \
+             patch.object(ai, '_google_translate_text', return_value='谷歌1\n谷歌2') as gg_fn:
+            # No API key + auto -> tries Microsoft first
+            res, used = ai.translate_regions(page, '简体中文', 'auto')
+            self.assertEqual(used, 'microsoft')
+            self.assertEqual(res, {0: '从数据中学习', 1: '测试预测'})
+            ms_fn.assert_called_once()
+            gg_fn.assert_not_called()
+
+        # No API key + auto when Microsoft fails -> falls back to Google
+        with patch.object(ai, '_microsoft_translate_text', side_effect=AppError('ms down')), \
+             patch.object(ai, '_google_translate_text', return_value='从数据中学习\n测试预测'):
+            res, used = ai.translate_regions(page, '简体中文', 'auto')
+            self.assertEqual(used, 'google')
+            self.assertEqual(res, {0: '从数据中学习', 1: '测试预测'})
+
+        # Explicit Google when API key IS configured -> uses Google directly
+        ai.save_config('https://api.example.com/v1', 'sk-local-12345678', 'gpt-4o', save_api_key=True)
+        with patch.object(ai, '_google_translate_text', side_effect=lambda text, code: 'line1' if '\n' in text else f'T:{text}'):
+            # Mismatched newline count triggers safe per-item fallback
+            res, used = ai.translate_regions(page, '简体中文', 'google')
+            self.assertEqual(used, 'google')
+            self.assertEqual(res, {0: 'T:Learning from data', 1: 'T:Test the prediction'})
+
 
 class AIConfigHTTPTests(unittest.TestCase):
     def setUp(self):
@@ -184,6 +211,51 @@ class AIConfigHTTPTests(unittest.TestCase):
                 with urlopen(clear_req) as resp:
                     cleared = json.load(resp)
                 self.assertFalse(cleared['configured'])
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_progress_disk_persistence_and_validation(self):
+        doc_key = 'a' * 64
+        with TemporaryDirectory() as pdir, make_server(0, progress_dir=pdir) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f'http://127.0.0.1:{server.server_port}'
+            try:
+                with self.assertRaises(HTTPError) as bad_key:
+                    urlopen(origin + '/api/progress?key=../etc/passwd')
+                self.assertEqual(bad_key.exception.code, 400)
+                bad_key.exception.close()
+
+                payload = {
+                    'key': doc_key,
+                    'name': 'lecture.pdf',
+                    'total': 10,
+                    'page': 4,
+                    'pages': [{'page': 4, 'messages': [{'role': 'assistant', 'content': '讲解'}], 'userNote': '重点', 'starred': True, 'translations': [['简体中文', {'image': 'img', 'engine': 'google', 'regions': []}]]}],
+                    'toc': [],
+                    'updatedAt': 123456,
+                }
+                req = Request(origin + '/api/progress', data=json.dumps(payload).encode(), headers={'Origin': origin, 'Content-Type': 'application/json'})
+                with urlopen(req) as resp:
+                    self.assertEqual(json.load(resp), {'ok': True})
+
+                with urlopen(origin + f'/api/progress?key={doc_key}') as resp:
+                    loaded = json.load(resp)['doc']
+                self.assertEqual(loaded['page'], 4)
+                self.assertEqual(loaded['name'], 'lecture.pdf')
+
+                with urlopen(origin + '/api/library') as resp:
+                    lib = json.load(resp)['docs']
+                self.assertEqual(len(lib), 1)
+                self.assertEqual(lib[0]['pagesCount'], 1)
+
+                del_req = Request(origin + '/api/progress/delete', data=json.dumps({'key': doc_key}).encode(), headers={'Origin': origin, 'Content-Type': 'application/json'})
+                with urlopen(del_req) as resp:
+                    self.assertEqual(json.load(resp), {'ok': True})
+
+                with urlopen(origin + f'/api/progress?key={doc_key}') as resp:
+                    self.assertIsNone(json.load(resp)['doc'])
             finally:
                 server.shutdown()
                 thread.join()

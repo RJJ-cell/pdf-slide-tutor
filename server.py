@@ -3,12 +3,15 @@ import base64
 import binascii
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import re
+import threading
 from urllib.parse import urlsplit, parse_qs
 import webbrowser
 
 import ai
-from tutor import AppError, describe_pdf, inspect_pdf, render_page, render_thumbnails, search_pdf
+from tutor import AppError, describe_pdf, inspect_pdf, mask_image_regions, render_page, render_thumbnails, search_pdf
 
 
 ROOT = Path(__file__).resolve().parent
@@ -24,6 +27,100 @@ if _KATEX_FONTS.is_dir():
         if _font.is_file() and _font.suffix == '.woff2':
             STATIC[f'/vendor/katex/fonts/{_font.name}'] = (f'vendor/katex/fonts/{_font.name}', 'font/woff2')
 MAX_PDF = 60 * 1024 * 1024
+DEFAULT_PORT = 28642
+DEFAULT_PROGRESS_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'PDFSlideTutor' / 'progress'
+_PROGRESS_LOCK = threading.Lock()
+_KEY_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _validate_doc_key(key):
+    if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+        raise AppError('文档标识无效。')
+    return key
+
+
+def _load_progress(progress_dir, key):
+    if not progress_dir:
+        return None
+    key = _validate_doc_key(key)
+    path = progress_dir / f'{key}.json'
+    with _PROGRESS_LOCK:
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+    return data if isinstance(data, dict) else None
+
+
+def _save_progress(progress_dir, payload):
+    if not progress_dir:
+        return
+    key = _validate_doc_key(payload.get('key'))
+    page = payload.get('page', 1)
+    total = payload.get('total', 0)
+    name = payload.get('name', 'PDF')
+    pages = payload.get('pages', [])
+    toc = payload.get('toc', [])
+    updated_at = payload.get('updatedAt', 0)
+    if type(page) is not int or page < 1 or type(total) is not int or total < 0:
+        raise AppError('学习进度页码无效。')
+    if not isinstance(name, str) or not isinstance(pages, list) or not isinstance(toc, list):
+        raise AppError('学习进度格式无效。')
+    record = {
+        'key': key,
+        'name': name[:300],
+        'total': total,
+        'page': page,
+        'pages': pages,
+        'toc': toc,
+        'updatedAt': updated_at if isinstance(updated_at, (int, float)) else 0,
+    }
+    path = progress_dir / f'{key}.json'
+    with _PROGRESS_LOCK:
+        progress_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, path)
+
+
+def _delete_progress(progress_dir, key):
+    if not progress_dir:
+        return
+    key = _validate_doc_key(key)
+    path = progress_dir / f'{key}.json'
+    with _PROGRESS_LOCK:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _list_library(progress_dir):
+    if not progress_dir or not progress_dir.is_dir():
+        return []
+    docs = []
+    with _PROGRESS_LOCK:
+        files = list(progress_dir.glob('*.json'))
+    for item in files:
+        if not _KEY_RE.fullmatch(item.stem):
+            continue
+        try:
+            data = json.loads(item.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pages = data.get('pages') if isinstance(data.get('pages'), list) else []
+        docs.append({
+            'key': item.stem,
+            'name': data.get('name') or 'PDF',
+            'page': data.get('page') or 1,
+            'total': data.get('total') or '?',
+            'pagesCount': len(pages),
+            'updatedAt': data.get('updatedAt') or 0,
+        })
+    docs.sort(key=lambda d: d['updatedAt'], reverse=True)
+    return docs[:5]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -64,7 +161,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():
             return self.json(403, {'error':'请通过本机启动地址访问。'})
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path == '/favicon.ico':
             self.send_response(204)
             self.send_header('Cache-Control', 'public, max-age=86400')
@@ -72,6 +170,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/ai/config':
             return self.json(200, ai.get_config_status())
+        if path == '/api/library':
+            return self.json(200, {'docs': _list_library(getattr(self.server, 'progress_dir', None))})
+        if path == '/api/progress':
+            try:
+                key = parse_qs(parsed.query).get('key', [''])[0]
+                return self.json(200, {'doc': _load_progress(getattr(self.server, 'progress_dir', None), key)})
+            except AppError as exc:
+                return self.json(400, {'error': str(exc)})
         item = STATIC.get(path)
         if item is None:
             return self.json(404, {'error':'找不到该资源。'})
@@ -83,10 +189,25 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host() or self.headers.get('Origin') != origin:
             return self.json(403, {'error':'请求来源不是此本机页面。'})
         path = urlsplit(self.path)
-        if path.path not in ('/api/document', '/api/meta', '/api/thumbnails', '/api/search', '/api/page', '/api/explain', '/api/translate', '/api/lecture', '/api/ai/connect', '/api/ai/config', '/api/ai/clear-key'):
+        if path.path not in ('/api/document', '/api/meta', '/api/thumbnails', '/api/search', '/api/page', '/api/explain', '/api/translate', '/api/lecture', '/api/ai/connect', '/api/ai/config', '/api/ai/clear-key', '/api/progress', '/api/progress/delete'):
             return self.json(404, {'error':'找不到该接口。'})
         if path.path == '/api/lecture':
             return self.lecture()
+        if path.path in ('/api/progress', '/api/progress/delete'):
+            try:
+                pdir = getattr(self.server, 'progress_dir', None)
+                if path.path == '/api/progress':
+                    _save_progress(pdir, self.read_json(32 * 1024 * 1024))
+                else:
+                    _delete_progress(pdir, self.read_json(4096).get('key', ''))
+                return self.json(200, {'ok': True})
+            except AppError as exc:
+                return self.json(400, {'error': str(exc)})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                print(f'Internal error: {type(exc).__name__}', flush=True)
+                return self.json(500, {'error':'保存学习进度时发生内部错误。'})
         if path.path in ('/api/ai/connect', '/api/ai/config', '/api/ai/clear-key'):
             try:
                 if path.path == '/api/ai/clear-key':
@@ -142,10 +263,17 @@ class Handler(BaseHTTPRequestHandler):
                 if path.path == '/api/explain':
                     output = {'notes': ai.explain(page, number, describe_pdf(data))}
                 elif path.path == '/api/translate':
-                    translations = ai.translate(page, query.get('lang', ['简体中文'])[0])
-                    output = {'image':page['clean'], 'regions':[dict(r, translated=translations[r['id']]) for r in page['regions']]}
+                    translations, used_engine = ai.translate_regions(page, query.get('lang', ['简体中文'])[0], query.get('engine', ['auto'])[0])
+                    ocr_regions = [r for r in page['regions'] if r.get('ocr')]
+                    clean_image = mask_image_regions(page['clean'], ocr_regions) if ocr_regions else page['clean']
+                    output = {
+                        'image': clean_image,
+                        'engine': used_engine,
+                        'ocrCount': len(ocr_regions),
+                        'regions': [dict(r, translated=translations[r['id']]) for r in page['regions']],
+                    }
                 else:
-                    output = {'image':page['image'], 'regions':len(page['regions'])}
+                    output = {'image':page['image'], 'regions':len(page['regions']), 'images':page.get('images', 0)}
         except AppError as exc:
             return self.json(400, {'error':str(exc)})
         except (BrokenPipeError, ConnectionResetError):
@@ -206,16 +334,31 @@ class Handler(BaseHTTPRequestHandler):
             emit({'error':'AI 讲解时发生内部错误，请重试。'})
 
 
-def make_server(port):
-    return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+class LocalHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != 'nt'
+
+
+def make_server(port, progress_dir=None):
+    server = LocalHTTPServer(('127.0.0.1', port), Handler)
+    server.progress_dir = Path(progress_dir) if progress_dir else None
+    return server
+
+
+def _open_default_server(requested_port, progress_dir):
+    if requested_port is not None:
+        return make_server(requested_port, progress_dir=progress_dir)
+    try:
+        return make_server(DEFAULT_PORT, progress_dir=progress_dir)
+    except OSError:
+        return make_server(0, progress_dir=progress_dir)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--port', type=int, default=0)
+    parser.add_argument('--port', type=int, default=None)
     parser.add_argument('--no-browser', action='store_true')
     args = parser.parse_args()
-    with make_server(args.port) as server:
+    with _open_default_server(args.port, DEFAULT_PROGRESS_DIR) as server:
         url = f'http://127.0.0.1:{server.server_port}/'
         print(f'PDF Slide Tutor: {url}\nClose this window to stop.', flush=True)
         if not args.no_browser:

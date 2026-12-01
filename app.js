@@ -37,26 +37,61 @@ function dbDelete(key) {
     request.onerror = () => resolve(false);
   });
 }
+function buildDocSnapshot() {
+  if (!state.docKey) return null;
+  const pages = [...state.cache].filter(([,entry]) => entry.messages?.length || entry.userNote || entry.starred || [...(entry.translations || new Map())].some(([,v]) => v?.result)).map(([page,entry]) => ({
+    page, messages:entry.messages || [], userNote:entry.userNote || '', starred:Boolean(entry.starred),
+    translations:[...(entry.translations || new Map())].filter(([,value]) => value?.result).map(([lang,value]) => [lang,value.result]),
+  }));
+  return {key:state.docKey, name:state.file?.name || 'PDF', total:state.total, page:state.page, pages, updatedAt:Date.now(), toc:state.meta.toc || []};
+}
+async function persistNow() {
+  clearTimeout(state.persistTimer);
+  state.persistTimer = 0;
+  const snapshot = buildDocSnapshot();
+  if (!snapshot) return;
+  const existing = await dbGet(snapshot.key) || {};
+  const record = {...existing, ...snapshot, name:state.file?.name || existing.name || 'PDF'};
+  await Promise.all([
+    dbPut(record),
+    fetch('/api/progress', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(record)}).catch(() => {}),
+  ]);
+  refreshProgress();
+}
 function schedulePersist() {
   clearTimeout(state.persistTimer);
   if (!state.docKey) return;
-  state.persistTimer = setTimeout(async () => {
-    const pages = [...state.cache].filter(([,entry]) => entry.messages?.length || entry.userNote || entry.starred || entry.translations?.size).map(([page,entry]) => ({
-      page, messages:entry.messages || [], userNote:entry.userNote || '', starred:Boolean(entry.starred),
-      translations:[...(entry.translations || new Map())].filter(([,value]) => value.result).map(([lang,value]) => [lang,value.result]),
-    }));
-    const existing = await dbGet(state.docKey) || {};
-    await dbPut({...existing,key:state.docKey,name:state.file?.name || existing.name || 'PDF',total:state.total,page:state.page,pages,updatedAt:Date.now(),toc:state.meta.toc || []});
-    refreshProgress();
-  }, 350);
+  state.persistTimer = setTimeout(() => { persistNow(); }, 250);
 }
+function flushPendingPersist() {
+  if (!state.persistTimer || !state.docKey) return;
+  clearTimeout(state.persistTimer);
+  state.persistTimer = 0;
+  const snapshot = buildDocSnapshot();
+  if (!snapshot) return;
+  dbPut(snapshot);
+  fetch('/api/progress', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(snapshot), keepalive:true}).catch(() => {});
+}
+window.addEventListener('pagehide', flushPendingPersist);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushPendingPersist(); });
 async function restoreDocument(key) {
-  const saved = await dbGet(key);
+  const [localSaved, diskRes] = await Promise.all([
+    dbGet(key),
+    fetch(`/api/progress?${new URLSearchParams({key})}`).then(r => r.ok ? r.json() : null).catch(() => null),
+  ]);
+  const diskSaved = diskRes?.doc || null;
+  const saved = (!localSaved && !diskSaved) ? null :
+    (!localSaved) ? diskSaved :
+    (!diskSaved) ? localSaved :
+    ((diskSaved.updatedAt || 0) >= (localSaved.updatedAt || 0) ? diskSaved : localSaved);
   if (!saved) return;
   state.page = Math.min(saved.page || 1, state.total);
   state.cache.clear(); state.starred.clear();
   for (const item of saved.pages || []) {
-    const entry = {translations:new Map(item.translations || []), messages:item.messages || [], userNote:item.userNote || '', starred:Boolean(item.starred)};
+    const translations = new Map((item.translations || []).map(([lang, value]) => [lang, value?.result ? value : {result: value}]));
+    const messages = item.messages || [];
+    const notes = messages.find(message => message.role === 'assistant')?.content || '';
+    const entry = {translations, messages, notes, userNote:item.userNote || '', starred:Boolean(item.starred)};
     if (entry.starred) state.starred.add(item.page);
     state.cache.set(item.page, entry);
   }
@@ -132,7 +167,7 @@ function notesMarkup(target, text) {
     table.append(body); (inAnswer && answer ? answer : fragment).append(table);
   };
   const appendInline = (node, value) => {
-    const pattern = /(\$\$[\s\S]+?\$\$|\$(?!\$)[^$\n]+?\$|\\\[([\s\S]*?)\\\]|\\\([\s\S]+?\\\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+    const pattern = /(\$\$[\s\S]+?\$\$|\$(?!\$)[^$\n]+?\$|\\\[([\s\S]*?)\\\]|\\\([\s\S]+?\\\)|`[^`]+`|\*\*(?:[^*]|\*(?!\*))+?\*\*|\*[^*]+\*)/g;
     let last = 0, match;
     while ((match = pattern.exec(value))) {
       if (match.index > last) node.append(document.createTextNode(value.slice(last, match.index)));
@@ -143,8 +178,15 @@ function notesMarkup(target, text) {
       } else if (token.startsWith('\\(') || token.startsWith('$')) {
         node.append(renderMath(token.startsWith('$') ? token.replace(/^\$|\$$/g,'') : token.slice(2,-2), false));
       } else if (token.startsWith('`')) node.append(makeNode('code', token.slice(1,-1)));
-      else if (token.startsWith('**')) node.append(makeNode('strong', token.slice(2,-2)));
-      else node.append(makeNode('em', token.slice(1,-1)));
+      else if (token.startsWith('**')) {
+        const strong = makeNode('strong');
+        appendInline(strong, token.slice(2, -2));
+        node.append(strong);
+      } else {
+        const em = makeNode('em');
+        appendInline(em, token.slice(1, -1));
+        node.append(em);
+      }
       last = pattern.lastIndex;
     }
     if (last < value.length) node.append(document.createTextNode(value.slice(last)));
@@ -213,8 +255,12 @@ function drawSlide(target, data, alt) {
         const a = Math.abs(Math.sin(r.angle * Math.PI / 180));
         const c = Math.abs(Math.cos(r.angle * Math.PI / 180));
         const boxW = r.w * W, boxH = r.h * H;
-        const height = Math.max(1, Math.min(Math.max(boxW,boxH), r.size * W * 1.35));
-        const width = Math.max(1, c >= a ? (boxW - a*height)/Math.max(c,.1) : (boxH - c*height)/Math.max(a,.1));
+        const height = r.multiline
+          ? Math.max(1, boxH)
+          : Math.max(1, Math.min(Math.max(boxW,boxH), Math.max(r.ocr ? boxH : 0, r.size * W * 1.35)));
+        const width = r.multiline
+          ? Math.max(1, boxW)
+          : Math.max(1, c >= a ? (boxW - a*height)/Math.max(c,.1) : (boxH - c*height)/Math.max(a,.1));
         Object.assign(node.style, {left:`${(r.x+r.w/2)*100}%`, top:`${(r.y+r.h/2)*100}%`, width:`${width}px`, height:`${height}px`});
         let size = Math.max(1, Math.min(r.size*W, height/1.08));
         node.style.fontSize = `${size}px`;
@@ -363,7 +409,7 @@ function show() {
   el('total').textContent = state.total;
   el('prev').disabled = p <= 1; el('next').disabled = p >= state.total;
   el('lecture-page').textContent = `第 ${p} 页`;
-  el('source-status').textContent = entry.source?.regions === 0 ? '无可选文字层' : '';
+  el('source-status').textContent = entry.source?.regions === 0 ? (entry.source?.images ? '纯图像页 · 支持识图翻译' : '无可选文字层') : '';
   if (entry.source) drawSlide(el('source'), entry.source, `第 ${p} 页原文`);
   else if (entry.pageError) placeholder(el('source'), '此页未能显示。重新输入页码可重试。');
   else el('source').replaceChildren();
@@ -377,14 +423,20 @@ function show() {
   el('toggle-translation').hidden = state.comparing;
   el('toggle-translation').setAttribute('aria-expanded', String(state.comparing));
   el('translated').classList.toggle('with-backdrop',localStorage.getItem('translationBackdrop')!=='false');
-  el('translation-lang').textContent = language;
+  const ENGINE_LABELS = {ai:'AI 翻译', google:'谷歌翻译', microsoft:'微软翻译'};
+  const engineLabel = translation?.result?.engine ? ENGINE_LABELS[translation.result.engine] : '';
+  const ocrCount = translation?.result?.ocrCount || 0;
+  const ocrSuffix = ocrCount > 0 ? ` · 含识图 ${ocrCount} 处` : '';
+  el('translation-lang').textContent = (engineLabel ? `${language} · ${engineLabel}` : language) + ocrSuffix;
   if (state.comparing && translation?.result) drawSlide(el('translated'), translation.result, `第 ${p} 页译文 · ${language}`);
   else if (state.comparing) {
     overlayObserver?.disconnect();
     placeholder(el('translated'), translation?.busy ? '正在翻译并对齐原文位置…' : '点击「翻译本页」，在这里对照查看。');
   }
+  const selectedEngine = el('translate-engine').value;
+  const sameEngine = translation?.result && (translation.result.engine === selectedEngine || (selectedEngine === 'auto' && translation.requestedEngine === 'auto') || !translation.result.engine);
   el('translate').disabled = !entry.source || Boolean(translation?.busy);
-  el('translate').textContent = translation?.busy ? '翻译中…' : translation?.result && !state.comparing ? '显示译文' : '翻译本页';
+  el('translate').textContent = translation?.busy ? '翻译中…' : sameEngine && !state.comparing ? '显示译文' : translation?.result && !sameEngine ? '重新翻译' : '翻译本页';
   el('star-page').setAttribute('aria-pressed',String(Boolean(entry.starred)));
   el('star-page').textContent=entry.starred?'★ 重点':'☆ 重点';
   el('note-toggle').setAttribute('aria-expanded',String(Boolean(entry.noteOpen)));
@@ -444,7 +496,7 @@ async function load(file) {
     for (const entry of state.cache.values()) entry.controller?.abort();
     el('crop-toggle').setAttribute('aria-pressed','false');
     if (cropDrag) { cropDrag.box.remove(); cropDrag = null; }
-    state.file=file;state.total=data.total;state.meta=meta;state.cache.clear();state.starred.clear();state.comparing=true;state.mode='compare';state.docKey=key;
+    state.file=file;state.total=data.total;state.page=1;state.meta=meta;state.cache.clear();state.starred.clear();state.comparing=true;state.mode='compare';state.docKey=key;
     zoom(100);viewers.forEach(node=>node.scrollTo(0,0));
     el('filename').textContent=file.name;el('filename').title=file.name;el('empty').hidden=true;el('work').hidden=false;el('export-open').hidden=false;
     renderToc();await restoreDocument(key);await go(state.page);schedulePersist();
@@ -546,10 +598,10 @@ async function generateLecture(question = '') {
     entry.notes = entry.messages.find(message=>message.role==='assistant')?.content || '';
     entry.pending = null;
     entry.draft = '';
-    schedulePersist();
+    persistNow();
   } catch (error) {
     if(error.name==='AbortError'){
-      if(answer.content.trim()){entry.messages=[...history,answer];entry.notes=entry.messages.find(message=>message.role==='assistant')?.content||'';entry.pending=null;entry.draft='';schedulePersist();}
+      if(answer.content.trim()){entry.messages=[...history,answer];entry.notes=entry.messages.find(message=>message.role==='assistant')?.content||'';entry.pending=null;entry.draft='';persistNow();}
       else entry.pending=null;
     } else {
       entry.streamError = true;
@@ -573,14 +625,21 @@ el('followup').onsubmit = event => {
 for(const button of document.querySelectorAll('[data-quick]'))button.onclick=()=>{el('question').value=button.dataset.quick;el('question').focus();el('followup').requestSubmit();};
 el('translate').onclick = async () => {
   const entry = current(); if (!entry?.source) return;
-  const file = state.file, page = state.page, lang = el('lang').value;
+  const file = state.file, page = state.page, lang = el('lang').value, engine = el('translate-engine').value;
   const item = entry.translations.get(lang) || {};
   state.comparing = true; state.mode = 'compare';
-  if (item.result || item.busy) { show(); return; }
-  item.busy = true; entry.translations.set(lang, item); show();
-  try { item.result = await api('translate', file, {page,lang}); }
+  if (item.busy) { show(); return; }
+  if (item.result && (item.result.engine === engine || (engine === 'auto' && item.requestedEngine === 'auto'))) {
+    show(); return;
+  }
+  item.busy = true; item.requestedEngine = engine; entry.translations.set(lang, item); show();
+  try { item.result = await api('translate', file, {page, lang, engine}); persistNow(); }
   catch (error) { if (visible(file, entry)) failure(error.message); }
   finally { item.busy = false; if (visible(file, entry)) show(); }
+};
+el('translate-engine').onchange = () => {
+  localStorage.setItem('translateEngine', el('translate-engine').value);
+  show();
 };
 el('toggle-translation').onclick = () => {
   state.comparing = true;
@@ -612,7 +671,7 @@ el('drawer-toggle').onclick=()=>toggleDrawer();
 for(const button of document.querySelectorAll('[data-drawer-tab]'))button.onclick=()=>setDrawerTab(button.dataset.drawerTab);
 for(const button of document.querySelectorAll('[data-page-filter]'))button.onclick=()=>{state.pageFilter=button.dataset.pageFilter;document.querySelectorAll('[data-page-filter]').forEach(item=>item.setAttribute('aria-pressed',String(item===button)));renderThumbs();};
 el('search-form').onsubmit=event=>{event.preventDefault();searchDocument(el('search-input').value);};
-el('clear-doc-data').onclick=async()=>{if(!state.docKey||!confirm('清空这份 PDF 的已保存讲解、译文、笔记和重点？此操作无法撤销。'))return;await dbDelete(state.docKey);state.cache.clear();state.starred.clear();schedulePersist();show();};
+el('clear-doc-data').onclick=async()=>{if(!state.docKey||!confirm('清空这份 PDF 的已保存讲解、译文、笔记和重点？此操作无法撤销。'))return;clearTimeout(state.persistTimer);state.persistTimer=0;await Promise.all([dbDelete(state.docKey),fetch('/api/progress/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:state.docKey})}).catch(()=>{})]);state.cache.clear();state.starred.clear();state.cache.set(state.page,{translations:new Map()});refreshProgress();show();};
 el('crop-toggle').onclick=()=>{
   const active=el('crop-toggle').getAttribute('aria-pressed')!=='true';el('crop-toggle').setAttribute('aria-pressed',String(active));
   const slide=el('source').querySelector('.slide');slide?.classList.toggle('selectable',active);
@@ -738,14 +797,16 @@ function applyAiConfigToModal(cfg) {
 }
 async function openAiConfigModal() {
   setConnectStatus('');
-  modal('ai-config-modal', true);
   try {
     const cfg = await jsonApi('/api/ai/config');
     applyAiConfigToModal(cfg);
+    modal('ai-config-modal', true);
     if (!cfg.base_url) el('ai-base-url').focus();
     else if (!cfg.configured) el('ai-api-key').focus();
     else el('ai-connect').focus();
   } catch (err) {
+    if (state.aiConfig) applyAiConfigToModal(state.aiConfig);
+    modal('ai-config-modal', true);
     setConnectStatus(err.message, 'err');
   }
 }
@@ -853,15 +914,30 @@ document.addEventListener('keydown', event => {
 });
 async function init() {
   refreshAiConfig();
+  const savedEngine = localStorage.getItem('translateEngine');
+  if (['auto', 'ai', 'google', 'microsoft'].includes(savedEngine)) el('translate-engine').value = savedEngine;
   state.db=await openStore();
   const theme=localStorage.getItem('readerTheme');
   if(['paper','light','dark'].includes(theme)){document.documentElement.dataset.theme=theme;for(const button of document.querySelectorAll('[data-theme-choice]'))button.setAttribute('aria-pressed',String(button.dataset.themeChoice===theme));}
   el('overlay-backdrop-toggle').setAttribute('aria-pressed',String(localStorage.getItem('translationBackdrop')!=='false'));
-  if(state.db){const transaction=state.db.transaction('documents');const request=transaction.objectStore('documents').getAll();request.onsuccess=()=>{
-    const docs=(request.result||[]).sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0)).slice(0,5);
-    if(!docs.length)return;el('recent-wrap').hidden=false;el('recent-list').replaceChildren();
-    for(const doc of docs){const row=makeNode('li'),name=makeNode('span',doc.name||'PDF'),summary=makeNode('small',`第 ${doc.page||1}/${doc.total||'?'} 页 · ${doc.pages?.length||0} 页有学习记录`);row.append(name,summary);el('recent-list').append(row);}
-  };}
+  const diskDocs = await fetch('/api/library').then(r => r.ok ? r.json() : null).then(d => d?.docs || []).catch(() => []);
+  const dbDocs = await new Promise(resolve => {
+    if (!state.db) return resolve([]);
+    const request = state.db.transaction('documents').objectStore('documents').getAll();
+    request.onsuccess = () => resolve(request.result || []);
+    request.onerror = () => resolve([]);
+  });
+  const byKey = new Map();
+  for (const doc of [...dbDocs, ...diskDocs]) {
+    if (!doc?.key) continue;
+    const count = typeof doc.pagesCount === 'number' ? doc.pagesCount : (doc.pages?.length || 0);
+    const prev = byKey.get(doc.key);
+    if (!prev || (doc.updatedAt || 0) >= (prev.updatedAt || 0)) byKey.set(doc.key, {...doc, pagesCount: count});
+  }
+  const docs = [...byKey.values()].sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0)).slice(0,5);
+  if(!docs.length)return;
+  el('recent-wrap').hidden=false;el('recent-list').replaceChildren();
+  for(const doc of docs){const row=makeNode('li'),name=makeNode('span',doc.name||'PDF'),summary=makeNode('small',`第 ${doc.page||1}/${doc.total||'?'} 页 · ${doc.pagesCount||0} 页有学习记录`);row.append(name,summary);el('recent-list').append(row);}
 }
 init();
 

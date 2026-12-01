@@ -12,6 +12,7 @@ from playwright.sync_api import expect, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ai
 from server import make_server
+from test_pdf import sample
 
 
 def run():
@@ -22,12 +23,14 @@ def run():
                 'data': [{'id': 'gpt-4o'}, {'id': 'claude-3-7-sonnet'}],
             }).encode())
 
+    pdf_bytes = sample()
     with TemporaryDirectory() as tmp:
         cfg_path = Path(tmp) / 'ai.json'
+        progress_dir = Path(tmp) / 'progress'
         with ai._CONFIG_LOCK:
             ai._SESSION.clear()
         with patch.object(ai, 'CONFIG', cfg_path), patch.object(ai.request, 'build_opener', return_value=FakeOpener()):
-            with make_server(0) as server:
+            with make_server(0, progress_dir=progress_dir) as server:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 try:
                     with sync_playwright() as pw:
@@ -77,11 +80,72 @@ def run():
                         expect(cfg_btn).to_contain_text('API: claude-3-7-sonnet')
                         saved_disk = json.loads(cfg_path.read_text(encoding='utf-8'))
                         assert 'api_key' not in saved_disk and saved_disk['model'] == 'claude-3-7-sonnet'
+
+                        # Test free Google and Microsoft translation selection on page without API key
+                        page.locator('#ai-config-open').click()
+                        page.locator('#ai-clear-key').click()
+                        page.locator('#ai-config-close').click()
+                        page.locator('#file').set_input_files({'name': 'sample.pdf', 'mimeType': 'application/pdf', 'buffer': pdf_bytes})
+                        expect(page.locator('#source img')).to_be_visible()
+
+                        with patch.object(ai, '_google_translate_text', return_value='从数据中学习'), \
+                             patch.object(ai, '_microsoft_translate_text', return_value='微软：从数据中学习'):
+                            page.locator('#translate-engine').select_option('google')
+                            page.locator('#translate').click()
+                            expect(page.locator('#translation-lang')).to_contain_text('谷歌翻译')
+                            expect(page.locator('#translated .overlay')).to_contain_text('从数据中学习')
+
+                            page.locator('#translate-engine').select_option('microsoft')
+                            expect(page.locator('#translate')).to_have_text('重新翻译')
+                            page.locator('#translate').click()
+                            expect(page.locator('#translation-lang')).to_contain_text('微软翻译')
+                            expect(page.locator('#translated .overlay')).to_contain_text('微软：从数据中学习')
+
+                        # Verify KaTeX math inside bold/italic Markdown renders instead of raw $...$
+                        page.evaluate('''() => {
+                            const host = document.getElementById('notes');
+                            notesMarkup(host, '- **最优解** 与 **邻域 $N(x)$** 及 **乘积 $a * b$**，还有 *斜体 $y_1$*。');
+                        }''')
+                        assert page.locator('#notes strong .katex').count() == 2
+                        assert page.locator('#notes em .katex').count() == 1
+                        assert '$' not in page.locator('#notes').inner_text()
+
+                        # Go to page 2, translate it, star it, explain it, then simulate closing server & reopening on a brand new port
+                        page.locator('#next').click()
+                        expect(page.locator('#source img')).to_have_attribute('alt', '第 2 页原文')
+                        page.locator('#star-page').click()
+                        with patch.object(ai, '_microsoft_translate_text', return_value='微软：测试预测'):
+                            page.locator('#translate-engine').select_option('microsoft')
+                            page.locator('#translate').click()
+                            expect(page.locator('#translated .overlay')).to_contain_text('微软：测试预测')
+                        page.wait_for_timeout(300)
+
                         assert not errors, errors
                         browser.close()
-                        print('Browser AI config UI test passed.')
                 finally:
                     server.shutdown()
+
+            # Restart server on a NEW port (fresh browser profile = empty IndexedDB) and verify disk progress restores page 2 + translation + star!
+            with make_server(0, progress_dir=progress_dir) as server2:
+                threading.Thread(target=server2.serve_forever, daemon=True).start()
+                try:
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.launch(channel='msedge', headless=True)
+                        page = browser.new_page(viewport={'width': 1280, 'height': 800})
+                        errors = []
+                        page.on('pageerror', lambda err: errors.append(str(err)))
+                        page.goto(f'http://127.0.0.1:{server2.server_port}/')
+                        expect(page.locator('#recent-list')).to_contain_text('sample.pdf')
+                        page.locator('#file').set_input_files({'name': 'sample.pdf', 'mimeType': 'application/pdf', 'buffer': pdf_bytes})
+                        expect(page.locator('#source img')).to_have_attribute('alt', '第 2 页原文')
+                        expect(page.locator('#star-page')).to_have_attribute('aria-pressed', 'true')
+                        expect(page.locator('#translated .overlay')).to_contain_text('微软：测试预测')
+                        expect(page.locator('#translation-lang')).to_contain_text('微软翻译')
+                        assert not errors, errors
+                        browser.close()
+                        print('Browser AI config, free translation, inline math, and cross-restart persistence UI test passed.')
+                finally:
+                    server2.shutdown()
         with ai._CONFIG_LOCK:
             ai._SESSION.clear()
 
